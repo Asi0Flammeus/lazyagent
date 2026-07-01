@@ -7,7 +7,12 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Live-CPU% at/above which an agent counts as "running" (vs idle).
+    /// Primary running/idle signal: seconds of no pane output after which an
+    /// agent is considered idle (waiting for input). Streaming output and
+    /// animated spinners keep a working agent under this; an idle prompt is not.
+    pub active_secs: u64,
+    /// Fallback signal: live-CPU% at/above which an agent counts as running even
+    /// with no recent pane output (e.g. a CPU-bound, non-redrawing task).
     pub run_cpu: u16,
     /// Data refresh cadence, milliseconds.
     pub refresh_ms: u64,
@@ -37,6 +42,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             run_cpu: 8,
+            active_secs: 3,
             refresh_ms: 1500,
             subs_refresh_s: 60,
             subs_cmd: None,

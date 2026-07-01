@@ -13,16 +13,34 @@ fn run(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Map every pane's shell pid → (`session:window.pane`, window name).
-pub fn pane_map() -> HashMap<i32, (String, String)> {
+/// tmux facts we key off a pane's shell pid.
+pub struct PaneInfo {
+    pub target: String,
+    pub window: String,
+    /// Epoch seconds of the window's last output activity (advances on redraw:
+    /// streaming tokens, spinners, tool output; freezes at an idle prompt).
+    pub activity: u64,
+}
+
+/// Map every pane's shell pid → its facts.
+pub fn pane_map() -> HashMap<i32, PaneInfo> {
     let mut map = HashMap::new();
-    let fmt = "#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}\t#{window_name}";
+    let fmt = "#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}\t#{window_name}\t#{window_activity}";
     if let Some(s) = run(&["list-panes", "-a", "-F", fmt]) {
         for line in s.lines() {
-            let mut it = line.splitn(3, '\t');
-            if let (Some(pid), Some(target), Some(win)) = (it.next(), it.next(), it.next()) {
+            let mut it = line.splitn(4, '\t');
+            if let (Some(pid), Some(target), Some(win), Some(act)) =
+                (it.next(), it.next(), it.next(), it.next())
+            {
                 if let Ok(pid) = pid.parse::<i32>() {
-                    map.insert(pid, (target.to_string(), win.to_string()));
+                    map.insert(
+                        pid,
+                        PaneInfo {
+                            target: target.to_string(),
+                            window: win.to_string(),
+                            activity: act.trim().parse().unwrap_or(0),
+                        },
+                    );
                 }
             }
         }

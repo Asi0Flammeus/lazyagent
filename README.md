@@ -80,17 +80,26 @@ quit or jump; `-B` drops tmux's popup border so lazyagent's own frame is flush.
 
 ## How detection works
 
-lazyagent scans `/proc` for processes matching its **matchers**, computes CPU
-from `/proc/<pid>/stat` jiffy deltas and RAM from `VmRSS`, then climbs each
-process's parent chain against `tmux list-panes -a` to find the pane it lives
-in. Forked worker children of an agent are collapsed into their parent.
+lazyagent scans `/proc` for processes matching its **matchers**, reads CPU from
+`/proc/<pid>/stat` jiffy deltas and RAM from `VmRSS`, then climbs each process's
+parent chain against `tmux list-panes -a` to find the pane it lives in. Forked
+worker children of an agent are collapsed into their parent.
+
+**Running vs idle is decided by output, not CPU.** An agent whose tmux window
+produced output within `active_secs` (default 3s) is *running* — streaming
+tokens and animated spinners keep it there while it works, and it flips to
+*idle* the instant it parks at a prompt waiting for you. Coding agents are
+I/O-bound on the model API (near-0% CPU even while busy), so CPU is only a
+fallback (`run_cpu`). Note the signal is per tmux *window*; agents sharing one
+window can't be told apart.
 
 ## Configuration
 
 Optional file at `~/.config/lazyagent/config.toml`. All keys are optional.
 
 ```toml
-run_cpu = 8            # live-CPU% at/above which an agent is "running"
+active_secs = 3        # idle if the pane had no output for this long (primary running/idle signal)
+run_cpu = 8            # fallback: live-CPU% that also counts as running
 refresh_ms = 1500      # fleet refresh cadence (ms)
 subs_refresh_s = 60    # subscription refresh cadence (s)
 preview = true         # show the pane-preview panel on startup

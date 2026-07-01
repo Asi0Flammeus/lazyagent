@@ -115,7 +115,17 @@ impl Detector {
 
             let secs = self.uptime_secs(p.starttime, now_epoch);
             let (uptime, _) = fmt_uptime(secs);
-            let (target, name) = resolve_pane(p.pid, &panes);
+            let (target, name, activity) = resolve_pane(p.pid, &panes);
+            // "active" = the pane produced output recently (streaming tokens, an
+            // animated spinner, tool output) or the process is CPU-bound. CPU
+            // alone misses agents that are busy but I/O-bound on the model API.
+            let active = match activity {
+                Some(act) => {
+                    now_epoch.saturating_sub(act) < self.cfg.active_secs
+                        || cpu >= self.cfg.run_cpu
+                }
+                None => cpu >= self.cfg.run_cpu,
+            };
 
             agents.push(Agent {
                 pid: p.pid,
@@ -126,7 +136,7 @@ impl Detector {
                 secs,
                 cpu,
                 ram_mb: p.ram_mb,
-                running: cpu >= self.cfg.run_cpu,
+                running: active,
                 target,
             });
         }
@@ -231,18 +241,26 @@ impl Detector {
 }
 
 /// Climb the ppid chain (up to 8 hops) until we hit a pid that owns a tmux pane.
-fn resolve_pane(pid: i32, panes: &HashMap<i32, (String, String)>) -> (Option<String>, Option<String>) {
+/// Returns (target, window name, last-activity epoch).
+fn resolve_pane(
+    pid: i32,
+    panes: &HashMap<i32, crate::tmux::PaneInfo>,
+) -> (Option<String>, Option<String>, Option<u64>) {
     let mut p = pid;
     for _ in 0..8 {
-        if let Some((target, win)) = panes.get(&p) {
-            return (Some(target.clone()), Some(win.clone()));
+        if let Some(info) = panes.get(&p) {
+            return (
+                Some(info.target.clone()),
+                Some(info.window.clone()),
+                Some(info.activity),
+            );
         }
         match read_ppid(p) {
             Some(pp) if pp > 1 => p = pp,
             _ => break,
         }
     }
-    (None, None)
+    (None, None, None)
 }
 
 fn read_cmdline(pid: i32) -> String {
