@@ -6,19 +6,100 @@ use crate::preview::{self, Preview};
 use crate::subs::{self, Shared};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::Text;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
+
+/// Ordering of the agent list.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sort {
+    /// Waiting-for-you first, then running, then idle — the "who needs me" view.
+    Smart,
+    Uptime,
+    Cpu,
+    Name,
+}
+
+impl Sort {
+    pub fn label(self) -> &'static str {
+        match self {
+            Sort::Smart => "smart",
+            Sort::Uptime => "uptime",
+            Sort::Cpu => "cpu",
+            Sort::Name => "name",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Sort::Smart => Sort::Uptime,
+            Sort::Uptime => Sort::Cpu,
+            Sort::Cpu => Sort::Name,
+            Sort::Name => Sort::Smart,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Filter {
+    All,
+    Running,
+    Waiting,
+}
+
+impl Filter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Filter::All => "all",
+            Filter::Running => "running",
+            Filter::Waiting => "waiting",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Filter::All => Filter::Running,
+            Filter::Running => Filter::Waiting,
+            Filter::Waiting => Filter::All,
+        }
+    }
+    fn keeps(self, a: &Agent) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Running => a.running,
+            Filter::Waiting => !a.running,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode {
+    Normal,
+    Search,
+}
 
 pub struct App {
     detector: Detector,
     pub fleet: Fleet,
+    /// Indices into `fleet.agents` after filter + sort (+ search) — the list the
+    /// user actually sees and navigates.
+    view: Vec<usize>,
+    /// Selection index into `view`.
     pub selected: usize,
+    pub sort: Sort,
+    pub filter: Filter,
+    pub mode: Mode,
+    pub query: String,
+    /// Pids that finished (running -> idle) and haven't been looked at yet.
+    attention: HashSet<i32>,
+    /// Previous scan's running state per pid, to detect finish transitions.
+    prev_running: HashMap<i32, bool>,
     pub preview_on: bool,
+    pub zoom: bool,
+    /// Lines scrolled up from the bottom of the preview (0 = follow latest).
+    pub preview_scroll: u16,
+    preview_history: u16,
     preview: Preview,
     pub subs: Shared,
     refresh: Duration,
     last_refresh: Instant,
-    /// Event-loop poll cadence == preview refresh cadence (keeps redraws in step
-    /// with the background capture thread).
     pub poll: Duration,
     pub status: Option<String>,
     pub should_quit: bool,
@@ -31,6 +112,7 @@ impl App {
         let refresh = Duration::from_millis(cfg.refresh_ms);
         let poll = Duration::from_millis(cfg.preview_ms.max(16));
         let preview_on = cfg.preview;
+        let history = cfg.preview_history;
         let subs = subs::spawn(
             cfg.subs_cmd.clone(),
             Duration::from_secs(cfg.subs_refresh_s.max(5)),
@@ -43,18 +125,34 @@ impl App {
         std::thread::sleep(Duration::from_millis(180));
         let fleet = detector.scan();
 
+        let prev_running = fleet.agents.iter().map(|a| (a.pid, a.running)).collect();
+        let attention = HashSet::new();
+        let sort = Sort::Smart;
+        let filter = Filter::All;
+
+        let view = build_view(&fleet, sort, filter, "", &attention);
         let want = if preview_on {
-            fleet.agents.first().and_then(|a| a.target.clone())
+            view.first().and_then(|&i| fleet.agents[i].target.clone())
         } else {
             None
         };
-        let preview = preview::spawn(want, poll);
+        let preview = preview::spawn(want, poll, history);
 
         App {
             detector,
             fleet,
+            view,
             selected: 0,
+            sort,
+            filter,
+            mode: Mode::Normal,
+            query: String::new(),
+            attention,
+            prev_running,
             preview_on,
+            zoom: false,
+            preview_scroll: 0,
+            preview_history: history.min(u16::MAX as u32) as u16,
             preview,
             subs,
             refresh,
@@ -67,10 +165,28 @@ impl App {
     }
 
     pub fn selected_agent(&self) -> Option<&Agent> {
-        self.fleet.agents.get(self.selected)
+        self.view.get(self.selected).map(|&i| &self.fleet.agents[i])
     }
 
-    /// Latest preview frame, cloned for rendering.
+    /// Visible agents paired with their attention flag, in view order.
+    pub fn visible(&self) -> Vec<(&Agent, bool)> {
+        self.view
+            .iter()
+            .map(|&i| {
+                let a = &self.fleet.agents[i];
+                (a, self.attention.contains(&a.pid))
+            })
+            .collect()
+    }
+
+    pub fn view_len(&self) -> usize {
+        self.view.len()
+    }
+
+    pub fn attention_count(&self) -> usize {
+        self.attention.len()
+    }
+
     pub fn preview_text(&self) -> Text<'static> {
         self.preview.lock().text.clone()
     }
@@ -79,17 +195,42 @@ impl App {
         if self.last_refresh.elapsed() < self.refresh {
             return;
         }
-        self.fleet = self.detector.scan();
+        let fleet = self.detector.scan();
+
+        // Detect finish transitions (running -> idle) and acknowledgements.
+        for a in &fleet.agents {
+            if matches!(self.prev_running.get(&a.pid), Some(true)) && !a.running {
+                self.attention.insert(a.pid);
+            }
+            if a.running {
+                self.attention.remove(&a.pid);
+            }
+        }
+        self.prev_running = fleet.agents.iter().map(|a| (a.pid, a.running)).collect();
+        let alive: HashSet<i32> = fleet.agents.iter().map(|a| a.pid).collect();
+        self.attention.retain(|pid| alive.contains(pid));
+
+        self.fleet = fleet;
         self.last_refresh = Instant::now();
-        if self.selected >= self.fleet.agents.len() {
-            self.selected = self.fleet.agents.len().saturating_sub(1);
+        self.rebuild_view();
+    }
+
+    /// Recompute the filtered/sorted view, keeping the same agent selected (by
+    /// pid) across reorders when possible.
+    fn rebuild_view(&mut self) {
+        let keep = self.selected_agent().map(|a| a.pid);
+        self.view = build_view(&self.fleet, self.sort, self.filter, &self.query, &self.attention);
+        self.selected = keep
+            .and_then(|pid| self.view.iter().position(|&i| self.fleet.agents[i].pid == pid))
+            .unwrap_or(0);
+        if self.selected >= self.view.len() {
+            self.selected = self.view.len().saturating_sub(1);
         }
         self.sync_preview();
     }
 
-    /// Tell the capture thread which pane to mirror (or nothing).
     fn sync_preview(&self) {
-        let want = if self.preview_on {
+        let want = if self.preview_on || self.zoom {
             self.selected_agent().and_then(|a| a.target.clone())
         } else {
             None
@@ -98,32 +239,104 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) {
-        self.status = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            self.should_quit = true;
+            return;
+        }
+        match self.mode {
+            Mode::Search => self.on_key_search(key, ctrl),
+            Mode::Normal => self.on_key_normal(key, ctrl),
+        }
+    }
+
+    fn on_key_normal(&mut self, key: KeyEvent, ctrl: bool) {
+        self.status = None;
         match key.code {
-            KeyCode::Char('c') if ctrl => self.should_quit = true,
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_by(-1),
             KeyCode::Char('g') | KeyCode::Home => self.select(0),
-            KeyCode::Char('G') | KeyCode::End => {
-                self.select(self.fleet.agents.len().saturating_sub(1))
-            }
+            KeyCode::Char('G') | KeyCode::End => self.select(self.view.len().saturating_sub(1)),
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => self.activate(),
             KeyCode::Char('p') => {
                 self.preview_on = !self.preview_on;
                 self.sync_preview();
+            }
+            KeyCode::Char('z') => {
+                self.zoom = !self.zoom;
+                if self.zoom {
+                    self.preview_on = true;
+                }
+                self.sync_preview();
+            }
+            KeyCode::Char('u') if ctrl => self.scroll_preview(10),
+            KeyCode::Char('d') if ctrl => self.scroll_preview(-10),
+            KeyCode::PageUp => self.scroll_preview(10),
+            KeyCode::PageDown => self.scroll_preview(-10),
+            KeyCode::Char('s') => {
+                self.sort = self.sort.next();
+                self.rebuild_view();
+                self.status = Some(format!("sort: {}", self.sort.label()));
+            }
+            KeyCode::Char('f') => {
+                self.filter = self.filter.next();
+                self.rebuild_view();
+                self.status = Some(format!("filter: {}", self.filter.label()));
+            }
+            KeyCode::Char('/') => {
+                self.mode = Mode::Search;
+                self.query.clear();
+                self.rebuild_view();
             }
             KeyCode::Char('r') => {
                 self.last_refresh = Instant::now() - self.refresh;
                 self.refresh_if_due();
             }
-            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => self.activate(),
             _ => {}
         }
     }
 
+    fn on_key_search(&mut self, key: KeyEvent, ctrl: bool) {
+        self.status = None;
+        match key.code {
+            KeyCode::Esc => self.exit_search(),
+            KeyCode::Enter => {
+                self.activate();
+                if !self.should_quit {
+                    self.exit_search();
+                }
+            }
+            KeyCode::Backspace => {
+                self.query.pop();
+                self.rebuild_view();
+            }
+            KeyCode::Up => self.move_by(-1),
+            KeyCode::Down => self.move_by(1),
+            KeyCode::Char('n') if ctrl => self.move_by(1),
+            KeyCode::Char('p') if ctrl => self.move_by(-1),
+            KeyCode::Char(c) if !ctrl => {
+                self.query.push(c);
+                self.rebuild_view();
+            }
+            _ => {}
+        }
+    }
+
+    fn exit_search(&mut self) {
+        self.mode = Mode::Normal;
+        self.query.clear();
+        self.rebuild_view();
+    }
+
+    fn scroll_preview(&mut self, delta: i32) {
+        let max = self.preview_history;
+        let next = (self.preview_scroll as i32 + delta).clamp(0, max as i32);
+        self.preview_scroll = next as u16;
+    }
+
     fn move_by(&mut self, delta: isize) {
-        let n = self.fleet.agents.len();
+        let n = self.view.len();
         if n == 0 {
             return;
         }
@@ -132,19 +345,80 @@ impl App {
     }
 
     fn select(&mut self, idx: usize) {
-        if self.selected != idx {
-            self.selected = idx;
-            self.sync_preview();
+        self.selected = idx;
+        self.preview_scroll = 0;
+        if let Some(pid) = self.selected_agent().map(|a| a.pid) {
+            self.attention.remove(&pid);
         }
+        self.sync_preview();
     }
 
     fn activate(&mut self) {
-        match self.selected_agent().and_then(|a| a.target.clone()) {
-            Some(target) => {
+        let picked = self.selected_agent().map(|a| (a.pid, a.target.clone()));
+        match picked {
+            Some((pid, Some(target))) => {
+                self.attention.remove(&pid);
                 self.jump_to = Some(target);
                 self.should_quit = true;
             }
-            None => self.status = Some("this agent is not in a tmux pane".to_string()),
+            Some((_, None)) => {
+                self.status = Some("this agent is not in a tmux pane".to_string())
+            }
+            None => {}
         }
     }
+}
+
+/// Build the ordered/filtered list of indices into `fleet.agents`.
+fn build_view(
+    fleet: &Fleet,
+    sort: Sort,
+    filter: Filter,
+    query: &str,
+    attention: &HashSet<i32>,
+) -> Vec<usize> {
+    let needle = query.to_lowercase();
+    let mut idx: Vec<usize> = (0..fleet.agents.len())
+        .filter(|&i| filter.keeps(&fleet.agents[i]))
+        .filter(|&i| needle.is_empty() || fuzzy(&haystack(&fleet.agents[i]), &needle))
+        .collect();
+
+    idx.sort_by(|&a, &b| {
+        let (x, y) = (&fleet.agents[a], &fleet.agents[b]);
+        match sort {
+            Sort::Smart => group(x, attention)
+                .cmp(&group(y, attention))
+                .then(x.since_output.cmp(&y.since_output))
+                .then(y.secs.cmp(&x.secs)),
+            Sort::Uptime => y.secs.cmp(&x.secs),
+            Sort::Cpu => y.cpu.cmp(&x.cpu).then(y.secs.cmp(&x.secs)),
+            Sort::Name => x
+                .name
+                .to_lowercase()
+                .cmp(&y.name.to_lowercase())
+                .then(y.secs.cmp(&x.secs)),
+        }
+    });
+    idx
+}
+
+/// Smart-sort bucket: waiting-for-you (0) < running (1) < idle (2).
+fn group(a: &Agent, attention: &HashSet<i32>) -> u8 {
+    if attention.contains(&a.pid) {
+        0
+    } else if a.running {
+        1
+    } else {
+        2
+    }
+}
+
+fn haystack(a: &Agent) -> String {
+    format!("{} {} {}", a.tool, a.name, a.project).to_lowercase()
+}
+
+/// Case-insensitive subsequence match (`needle` already lowercased).
+fn fuzzy(hay: &str, needle: &str) -> bool {
+    let mut chars = hay.chars();
+    needle.chars().all(|c| chars.any(|h| h == c))
 }

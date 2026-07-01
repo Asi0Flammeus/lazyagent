@@ -26,6 +26,9 @@ pub struct Config {
     /// Pane-preview capture cadence, milliseconds. Also the event-loop poll /
     /// redraw cadence, so lower = snappier preview (and a touch more CPU).
     pub preview_ms: u64,
+    /// Scrollback lines to capture for the preview (enables scrolling its
+    /// history with Ctrl-u/Ctrl-d / PageUp/PageDown).
+    pub preview_history: u32,
     /// How a process becomes an agent.
     pub matchers: Vec<Matcher>,
 }
@@ -51,6 +54,7 @@ impl Default for Config {
             subs_cmd: None,
             preview: true,
             preview_ms: 100,
+            preview_history: 300,
             matchers: default_matchers(),
         }
     }

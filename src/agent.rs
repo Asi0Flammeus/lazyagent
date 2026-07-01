@@ -19,6 +19,8 @@ pub struct Agent {
     pub cpu: u16,
     pub ram_mb: u64,
     pub running: bool,
+    /// Seconds since this pane last produced output (small while active).
+    pub since_output: u64,
     pub target: Option<String>,
 }
 
@@ -126,6 +128,7 @@ impl Detector {
                 }
                 None => cpu >= self.cfg.run_cpu,
             };
+            let since_output = activity.map(|a| now_epoch.saturating_sub(a)).unwrap_or(0);
 
             agents.push(Agent {
                 pid: p.pid,
@@ -137,6 +140,7 @@ impl Detector {
                 cpu,
                 ram_mb: p.ram_mb,
                 running: active,
+                since_output,
                 target,
             });
         }
@@ -311,17 +315,21 @@ fn parse_stat(stat: &str) -> Option<(i32, u64, u64)> {
 
 /// Compact uptime: "26m" / "4h12" / "2d3h". Returns (label, seconds).
 fn fmt_uptime(secs: u64) -> (String, u64) {
+    (human_dur(secs), secs)
+}
+
+/// Human-readable duration: "26m" / "4h12" / "2d3h".
+pub fn human_dur(secs: u64) -> String {
     let d = secs / 86_400;
     let h = (secs % 86_400) / 3_600;
     let m = (secs % 3_600) / 60;
-    let label = if d > 0 {
+    if d > 0 {
         format!("{d}d{h}h")
     } else if h > 0 {
         format!("{h}h{m:02}")
     } else {
         format!("{m}m")
-    };
-    (label, secs)
+    }
 }
 
 fn read_clk_tck() -> f64 {

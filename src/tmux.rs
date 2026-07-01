@@ -48,12 +48,15 @@ pub fn pane_map() -> HashMap<i32, PaneInfo> {
     map
 }
 
-/// Capture the visible content of a pane. With `colors`, keep ANSI escapes so
-/// the preview reproduces the agent's real colours.
-pub fn capture(target: &str, colors: bool) -> Option<Vec<u8>> {
-    let mut args = vec!["capture-pane", "-p", "-t", target];
-    if colors {
-        args.push("-e");
+/// Capture a pane's content with ANSI colours. `history` = extra scrollback
+/// lines to include (0 = just the visible screen).
+pub fn capture(target: &str, history: u32) -> Option<Vec<u8>> {
+    let start;
+    let mut args = vec!["capture-pane", "-p", "-e", "-t", target];
+    if history > 0 {
+        start = format!("-{history}");
+        args.push("-S");
+        args.push(&start);
     }
     let out = Command::new("tmux").args(&args).output().ok()?;
     out.status.success().then_some(out.stdout)

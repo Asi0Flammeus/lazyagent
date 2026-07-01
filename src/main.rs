@@ -82,7 +82,12 @@ fn print_help() {
          \x20   j/k, ↓/↑       Move selection\n\
          \x20   g/G            Top / bottom\n\
          \x20   Enter, l       Jump to the agent's tmux pane\n\
+         \x20   /              Fuzzy-find agents\n\
+         \x20   s              Cycle sort (smart/uptime/cpu/name)\n\
+         \x20   f              Cycle filter (all/running/waiting)\n\
          \x20   p              Toggle pane preview\n\
+         \x20   z              Zoom (fullscreen) preview\n\
+         \x20   Ctrl-u/Ctrl-d  Scroll preview (PgUp/PgDn)\n\
          \x20   r              Force refresh\n\
          \x20   q, Esc         Quit\n\n\
          CONFIG:\n    ~/.config/lazyagent/config.toml",

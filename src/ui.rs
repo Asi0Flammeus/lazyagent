@@ -1,23 +1,24 @@
 //! Rendering. Layout:
 //!
 //! ```text
-//! ┌ lazyagent ─────────────────────────────────────────┐
-//! │ ● 3 running · 2 idle    CPU 142%    RAM 5.1G        │
-//! ├ Agents (5) ───────────────┬ pane preview ──────────┤
-//! │ ▍● claude  centaur   2h13 │  … live capture-pane …  │
-//! │  ● omp     dicton    41m  │                         │
-//! │  ○ pi      vault     3d1h ├ Subscriptions ──────────┤
-//! │                          │ claude 5h ▓▓░ 42% ·3h28 │
-//! ├──────────────────────────┴─────────────────────────┤
-//! │ j/k move · ⏎ jump · p preview · r refresh · q quit  │
-//! └─────────────────────────────────────────────────────┘
+//! ╭ lazyagent · 5 agents ─────────────────────────────────────────────╮
+//! │ ● 2 running · 3 idle · ▲ 1 waiting · CPU 37% · RAM 2.8G            │
+//! ├ Agents (5) ───────────────────────┬ omp · fix-cloud ──────────────┤
+//! │ ▍▲ omp  bec-pr-review  1h  0%  2m  │  … live capture-pane …        │
+//! │  ● omp  reduce-cost    1h  9%      │                               │
+//! │  ○ omp  change-image   1h  0% 12m  ├ Subscriptions ────────────────┤
+//! │                                    │ claude 5h ▓▓░ 42% ·3h28       │
+//! ├────────────────────────────────────┴───────────────────────────────┤
+//! │ j/k move · ⏎ jump · / find · s sort · f filter · z zoom · q quit   │
+//! ╰─────────────────────────────────────────────────────────────────────╯
 //! ```
 
-use crate::app::App;
+use crate::agent::{human_dur, Agent};
+use crate::app::{App, Mode};
 use crate::subs::{Subs, Windows};
 use crate::theme;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Paragraph, Row, Table, TableState};
 use ratatui::Frame;
@@ -34,7 +35,11 @@ fn panel(title: &str) -> Block<'static> {
         ))
 }
 
-fn bold(color: ratatui::style::Color) -> Style {
+fn fg(color: Color) -> Style {
+    Style::default().fg(color)
+}
+
+fn bold(color: Color) -> Style {
     Style::default().fg(color).add_modifier(Modifier::BOLD)
 }
 
@@ -58,33 +63,44 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
     } else {
         theme::COMMENT
     };
-    let sep = Span::styled("   ·   ", Style::default().fg(theme::COMMENT));
-    let line = Line::from(vec![
-        Span::styled("● ", Style::default().fg(dot_color)),
+    let sep = Span::styled(" · ", fg(theme::COMMENT));
+    let mut spans = vec![
+        Span::styled("● ", fg(dot_color)),
         Span::styled(format!("{} running", fleet.running), bold(theme::GREEN)),
         sep.clone(),
-        Span::styled(format!("{} idle", fleet.idle()), Style::default().fg(theme::COMMENT)),
-        sep.clone(),
-        Span::styled("CPU ", Style::default().fg(theme::COMMENT)),
-        Span::styled(format!("{}%", fleet.cpu_pct), bold(theme::ORANGE)),
-        sep,
-        Span::styled("RAM ", Style::default().fg(theme::COMMENT)),
-        Span::styled(format!("{:.1}G", fleet.ram_gb), bold(theme::CYAN)),
-    ]);
+        Span::styled(format!("{} idle", fleet.idle()), fg(theme::COMMENT)),
+    ];
+    let waiting = app.attention_count();
+    if waiting > 0 {
+        spans.push(sep.clone());
+        spans.push(Span::styled(format!("▲ {waiting} waiting"), bold(theme::YELLOW)));
+    }
+    spans.push(sep.clone());
+    spans.push(Span::styled("CPU ", fg(theme::COMMENT)));
+    spans.push(Span::styled(format!("{}%", fleet.cpu_pct), bold(theme::ORANGE)));
+    spans.push(sep);
+    spans.push(Span::styled("RAM ", fg(theme::COMMENT)));
+    spans.push(Span::styled(format!("{:.1}G", fleet.ram_gb), bold(theme::CYAN)));
+
     let title = format!("lazyagent · {} agents", fleet.count());
-    f.render_widget(Paragraph::new(line).block(panel(&title)), area);
+    f.render_widget(Paragraph::new(Line::from(spans)).block(panel(&title)), area);
 }
 
 fn render_body(f: &mut Frame, area: Rect, app: &App) {
+    if app.zoom {
+        render_preview(f, area, app);
+        return;
+    }
+
     let subs = app.subs.lock().clone();
     let show_right = app.preview_on || subs.is_some();
-
     if !show_right {
         render_list(f, area, app);
         return;
     }
 
-    let cols = Layout::horizontal([Constraint::Percentage(37), Constraint::Percentage(63)]).split(area);
+    let cols =
+        Layout::horizontal([Constraint::Percentage(37), Constraint::Percentage(63)]).split(area);
     render_list(f, cols[0], app);
 
     match (app.preview_on, &subs) {
@@ -100,51 +116,74 @@ fn render_body(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_list(f: &mut Frame, area: Rect, app: &App) {
-    let title = format!("Agents ({})", app.fleet.count());
-    if app.fleet.agents.is_empty() {
-        let p = Paragraph::new("\n  No agent session running")
-            .style(Style::default().fg(theme::COMMENT))
-            .block(panel(&title));
+    let (shown, total) = (app.view_len(), app.fleet.count());
+    let title = if shown == total {
+        format!("Agents ({total})")
+    } else {
+        format!("Agents ({shown}/{total})")
+    };
+
+    let agents = app.visible();
+    if agents.is_empty() {
+        let msg = if total == 0 {
+            "\n  No agent session running"
+        } else {
+            "\n  No agents match"
+        };
+        let p = Paragraph::new(msg).style(fg(theme::COMMENT)).block(panel(&title));
         f.render_widget(p, area);
         return;
     }
 
-    let header = Row::new(["", "TOOL", "AGENT", "UP", "CPU", "RAM"])
-        .style(Style::default().fg(theme::COMMENT).add_modifier(Modifier::BOLD));
+    let header = Row::new(["", "TOOL", "AGENT", "UP", "CPU", "IDLE", "RAM"])
+        .style(bold(theme::COMMENT));
 
-    let rows: Vec<Row> = app
-        .fleet
-        .agents
+    let rows: Vec<Row> = agents
         .iter()
-        .map(|a| {
-            let dot_color = if a.running { theme::GREEN } else { theme::COMMENT };
-            let name_color = if a.running { theme::FG } else { theme::COMMENT };
+        .map(|(a, attention)| {
+            let (glyph, glyph_color) = if *attention {
+                ("▲", theme::YELLOW)
+            } else if a.running {
+                ("●", theme::GREEN)
+            } else {
+                ("○", theme::COMMENT)
+            };
+            let name_color = if *attention {
+                theme::YELLOW
+            } else if a.running {
+                theme::FG
+            } else {
+                theme::COMMENT
+            };
             let cpu_color = if a.cpu > 80 { theme::RED } else { theme::COMMENT };
+            let idle_color = if *attention { theme::YELLOW } else { theme::COMMENT };
             Row::new(vec![
-                Cell::from(Span::styled(if a.running { "●" } else { "○" }, Style::default().fg(dot_color))),
+                Cell::from(Span::styled(glyph, bold(glyph_color))),
                 Cell::from(Span::styled(a.tool.clone(), bold(theme::tool_color(&a.tool)))),
-                Cell::from(Span::styled(a.name.clone(), Style::default().fg(name_color))),
-                Cell::from(Span::styled(a.uptime.clone(), Style::default().fg(theme::COMMENT))),
-                Cell::from(Span::styled(format!("{}%", a.cpu), Style::default().fg(cpu_color))),
-                Cell::from(Span::styled(fmt_ram(a.ram_mb), Style::default().fg(theme::COMMENT))),
+                Cell::from(Span::styled(a.name.clone(), fg(name_color))),
+                Cell::from(Span::styled(a.uptime.clone(), fg(theme::COMMENT))),
+                Cell::from(Span::styled(format!("{}%", a.cpu), fg(cpu_color))),
+                Cell::from(Span::styled(fmt_idle(a), fg(idle_color))),
+                Cell::from(Span::styled(fmt_ram(a.ram_mb), fg(theme::COMMENT))),
             ])
         })
         .collect();
 
     let widths = [
         Constraint::Length(1),
-        Constraint::Length(7),
-        Constraint::Min(8),
-        Constraint::Length(5),
-        Constraint::Length(5),
         Constraint::Length(6),
+        Constraint::Min(6),
+        Constraint::Length(5),
+        Constraint::Length(4),
+        Constraint::Length(5),
+        Constraint::Length(5),
     ];
 
     let table = Table::new(rows, widths)
         .header(header)
         .column_spacing(1)
         .row_highlight_style(bold(theme::FG).bg(theme::CURRENT))
-        .highlight_symbol(Span::styled("▍ ", Style::default().fg(theme::PINK)))
+        .highlight_symbol(Span::styled("▍ ", fg(theme::PINK)))
         .block(panel(&title));
 
     let mut state = TableState::default();
@@ -153,19 +192,25 @@ fn render_list(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_preview(f: &mut Frame, area: Rect, app: &App) {
-    let title = app
+    let base = app
         .selected_agent()
         .map(|a| format!("{} · {}", a.tool, a.name))
         .unwrap_or_else(|| "preview".to_string());
+    let title = if app.preview_scroll > 0 {
+        format!("{base}  ↑{}", app.preview_scroll)
+    } else if app.zoom {
+        format!("{base}  (zoom)")
+    } else {
+        base
+    };
 
     let text = app.preview_text();
     let inner_h = area.height.saturating_sub(2);
     let total = text.lines.len() as u16;
-    let scroll = total.saturating_sub(inner_h);
+    let bottom = total.saturating_sub(inner_h);
+    let scroll = bottom.saturating_sub(app.preview_scroll);
 
-    let p = Paragraph::new(text)
-        .block(panel(&title))
-        .scroll((scroll, 0));
+    let p = Paragraph::new(text).block(panel(&title)).scroll((scroll, 0));
     f.render_widget(p, area);
 }
 
@@ -185,7 +230,7 @@ fn render_subs(f: &mut Frame, area: Rect, s: &Subs) {
 
 fn usage_line<'a>(
     provider: &'a str,
-    color: ratatui::style::Color,
+    color: Color,
     tag: &'a str,
     pct: u16,
     reset: &'a str,
@@ -194,39 +239,55 @@ fn usage_line<'a>(
     let uc = theme::usage_color(pct);
     Line::from(vec![
         Span::styled(format!("{provider:<6} "), bold(color)),
-        Span::styled(format!("{tag} "), Style::default().fg(theme::COMMENT)),
-        Span::styled(bar(pct, bar_w), Style::default().fg(uc)),
-        Span::styled(format!(" {pct:>3}%"), Style::default().fg(uc)),
-        Span::styled(format!(" ·{reset}"), Style::default().fg(theme::COMMENT)),
+        Span::styled(format!("{tag} "), fg(theme::COMMENT)),
+        Span::styled(bar(pct, bar_w), fg(uc)),
+        Span::styled(format!(" {pct:>3}%"), fg(uc)),
+        Span::styled(format!(" ·{reset}"), fg(theme::COMMENT)),
     ])
 }
 
 fn render_footer(f: &mut Frame, area: Rect, app: &App) {
+    if app.mode == Mode::Search {
+        let spans = vec![
+            Span::styled(" find ", bold(theme::PINK)),
+            Span::styled(app.query.clone(), fg(theme::FG)),
+            Span::styled("▏", fg(theme::PINK)),
+            Span::styled(format!("   {} matches", app.view_len()), fg(theme::COMMENT)),
+            Span::styled("   ⏎ jump · esc cancel", fg(theme::COMMENT)),
+        ];
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
+
     if let Some(msg) = &app.status {
-        let line = Line::from(Span::styled(
-            format!(" {msg}"),
-            Style::default().fg(theme::YELLOW),
-        ));
+        let line = Line::from(Span::styled(format!(" {msg}"), fg(theme::YELLOW)));
         f.render_widget(Paragraph::new(line), area);
         return;
     }
+
     let hints = [
         ("j/k", "move"),
-        ("g/G", "top/bottom"),
         ("⏎", "jump"),
+        ("/", "find"),
+        ("s", "sort"),
+        ("f", "filter"),
+        ("z", "zoom"),
         ("p", "preview"),
-        ("r", "refresh"),
         ("q", "quit"),
     ];
     let mut spans = vec![Span::raw(" ")];
     for (i, (key, desc)) in hints.iter().enumerate() {
         if i > 0 {
-            spans.push(Span::styled(" · ", Style::default().fg(theme::CURRENT)));
+            spans.push(Span::styled(" · ", fg(theme::CURRENT)));
         }
         spans.push(Span::styled(*key, bold(theme::FG)));
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(*desc, Style::default().fg(theme::COMMENT)));
+        spans.push(Span::styled(*desc, fg(theme::COMMENT)));
     }
+    spans.push(Span::styled(
+        format!("    sort:{} · filter:{}", app.sort.label(), app.filter.label()),
+        fg(theme::COMMENT),
+    ));
     f.render_widget(
         Paragraph::new(Line::from(spans)).alignment(Alignment::Left),
         area,
@@ -250,6 +311,18 @@ fn fmt_ram(mb: u64) -> String {
         format!("{:.1}G", mb as f64 / 1024.0)
     } else {
         format!("{mb}M")
+    }
+}
+
+/// Idle-for label: blank while active, seconds under a minute, else a compact
+/// duration.
+fn fmt_idle(a: &Agent) -> String {
+    if a.running {
+        String::new()
+    } else if a.since_output < 60 {
+        format!("{}s", a.since_output)
+    } else {
+        human_dur(a.since_output)
     }
 }
 

@@ -42,6 +42,11 @@ and keep losing track of which pane is which.
 - **Zero-config** — sensible defaults; a small TOML file if you want to tweak.
 - **Scriptable** — `lazyagent --json` prints the detected fleet for your own
   status bars / scripts.
+- **Attention view** — when an agent finishes (running→idle) it's flagged `▲`,
+  counted as "waiting" in the header, given an idle-for timer, and (in smart
+  sort) pushed to the top — so you always see who needs you first.
+- **Sort, filter & find** — cycle sort with `s`, filter to running/waiting with
+  `f`, and fuzzy-find by name/project with `/`.
 
 ## Install
 
@@ -74,7 +79,12 @@ quit or jump; `-B` drops tmux's popup border so lazyagent's own frame is flush.
 | `j` / `k`, `↓` / `↑` | Move selection |
 | `g` / `G` | Top / bottom |
 | `Enter`, `l` | Jump to the agent's tmux pane |
+| `/` | Fuzzy-find agents (Enter jumps, Esc cancels) |
+| `s` | Cycle sort — smart / uptime / cpu / name |
+| `f` | Cycle filter — all / running / waiting |
 | `p` | Toggle the pane preview |
+| `z` | Zoom the preview fullscreen |
+| `Ctrl-u` / `Ctrl-d`, `PgUp` / `PgDn` | Scroll the preview history |
 | `r` | Force refresh |
 | `q`, `Esc` | Quit |
 
@@ -93,6 +103,11 @@ I/O-bound on the model API (near-0% CPU even while busy), so CPU is only a
 fallback (`run_cpu`). Note the signal is per tmux *window*; agents sharing one
 window can't be told apart.
 
+**Attention** flags agents that just went running→idle (finished / waiting for
+input): a `▲` marker, a "waiting" count in the header, and — in the default
+*smart* sort — a spot at the top. It clears when you select or jump to the
+agent, or when it starts working again.
+
 ## Configuration
 
 Optional file at `~/.config/lazyagent/config.toml`. All keys are optional.
@@ -104,6 +119,7 @@ refresh_ms = 1500      # fleet refresh cadence (ms)
 subs_refresh_s = 60    # subscription refresh cadence (s)
 preview = true         # show the pane-preview panel on startup
 preview_ms = 100       # preview capture + redraw cadence (ms); lower = snappier
+preview_history = 300  # scrollback lines captured for the preview (Ctrl-u/d scrolls)
 subs_cmd = "my-usage-script"   # optional; see below
 
 # Which processes count as agents. Omit to use the built-in defaults:

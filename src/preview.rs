@@ -21,11 +21,11 @@ pub struct Shared {
 
 pub type Preview = Arc<Mutex<Shared>>;
 
-/// Capture + parse one pane. Pure and cheap when `want` is `None` (no tmux call),
-/// so it also seeds the first frame at startup.
-pub fn capture(want: &Option<String>) -> Text<'static> {
+/// Capture + parse one pane, including `history` scrollback lines. Pure and
+/// cheap when `want` is `None` (no tmux call), so it also seeds the first frame.
+pub fn capture(want: &Option<String>, history: u32) -> Text<'static> {
     match want {
-        Some(t) => match tmux::capture(t, true) {
+        Some(t) => match tmux::capture(t, history) {
             Some(bytes) => bytes
                 .into_text()
                 .unwrap_or_else(|_| Text::raw(String::from_utf8_lossy(&bytes).into_owned())),
@@ -37,15 +37,15 @@ pub fn capture(want: &Option<String>) -> Text<'static> {
 
 /// Spawn the capture loop at cadence `every`. The clone/capture/store dance keeps
 /// the (slow) subprocess call outside the lock.
-pub fn spawn(initial: Option<String>, every: Duration) -> Preview {
+pub fn spawn(initial: Option<String>, every: Duration, history: u32) -> Preview {
     let shared: Preview = Arc::new(Mutex::new(Shared {
-        text: capture(&initial),
+        text: capture(&initial, history),
         want: initial,
     }));
     let handle = shared.clone();
     thread::spawn(move || loop {
         let want = handle.lock().want.clone();
-        let text = capture(&want);
+        let text = capture(&want, history);
         handle.lock().text = text;
         thread::sleep(every);
     });
