@@ -1,0 +1,90 @@
+//! lazyagent — a lazygit-style TUI to monitor and jump to your running AI
+//! coding agents in tmux.
+
+mod agent;
+mod app;
+mod config;
+mod subs;
+mod theme;
+mod tmux;
+mod ui;
+
+use app::App;
+use config::Config;
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use std::io;
+use std::time::Duration;
+
+fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("lazyagent {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_help();
+        return Ok(());
+    }
+
+    let cfg = Config::load();
+
+    // `--json`: print the detected fleet once and exit (scriptable backend).
+    if args.iter().any(|a| a == "--json") {
+        let mut detector = agent::Detector::new(cfg);
+        detector.prime();
+        std::thread::sleep(Duration::from_millis(200));
+        let fleet = detector.scan();
+        println!("{}", serde_json::to_string(&fleet).unwrap_or_default());
+        return Ok(());
+    }
+
+    let mut app = App::new(cfg);
+    let mut terminal = ratatui::init();
+    let result = run(&mut terminal, &mut app);
+    ratatui::restore();
+    result?;
+
+    // Jump only after the TUI is torn down, so the tmux popup closes onto the
+    // selected pane.
+    if let Some(target) = app.jump_to {
+        tmux::jump(&target);
+    }
+    Ok(())
+}
+
+fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
+    while !app.should_quit {
+        terminal.draw(|f| ui::render(f, app))?;
+        if event::poll(Duration::from_millis(200))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Press {
+                    app.on_key(key);
+                }
+            }
+        }
+        app.refresh_if_due();
+    }
+    Ok(())
+}
+
+fn print_help() {
+    println!(
+        "lazyagent {}\n\
+         A lazygit-style TUI for your running AI coding agents in tmux.\n\n\
+         USAGE:\n    lazyagent [FLAGS]\n\n\
+         FLAGS:\n\
+         \x20   --json         Print the detected fleet as JSON and exit\n\
+         \x20   -h, --help     Show this help\n\
+         \x20   -V, --version  Show version\n\n\
+         KEYS:\n\
+         \x20   j/k, ↓/↑       Move selection\n\
+         \x20   g/G            Top / bottom\n\
+         \x20   Enter, l       Jump to the agent's tmux pane\n\
+         \x20   p              Toggle pane preview\n\
+         \x20   r              Force refresh\n\
+         \x20   q, Esc         Quit\n\n\
+         CONFIG:\n    ~/.config/lazyagent/config.toml",
+        env!("CARGO_PKG_VERSION")
+    );
+}
