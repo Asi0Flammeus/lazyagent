@@ -84,7 +84,7 @@ fn render_body(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let cols = Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)]).split(area);
+    let cols = Layout::horizontal([Constraint::Percentage(37), Constraint::Percentage(63)]).split(area);
     render_list(f, cols[0], app);
 
     match (app.preview_on, &subs) {
