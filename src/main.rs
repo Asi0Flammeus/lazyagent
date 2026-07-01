@@ -4,6 +4,7 @@
 mod agent;
 mod app;
 mod config;
+mod preview;
 mod subs;
 mod theme;
 mod tmux;
@@ -56,7 +57,7 @@ fn main() -> io::Result<()> {
 fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
     while !app.should_quit {
         terminal.draw(|f| ui::render(f, app))?;
-        if event::poll(Duration::from_millis(200))? {
+        if event::poll(app.poll)? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
                     app.on_key(key);

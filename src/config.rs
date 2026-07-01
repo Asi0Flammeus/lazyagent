@@ -23,6 +23,9 @@ pub struct Config {
     pub subs_cmd: Option<String>,
     /// Show the pane-preview panel on startup.
     pub preview: bool,
+    /// Pane-preview capture cadence, milliseconds. Also the event-loop poll /
+    /// redraw cadence, so lower = snappier preview (and a touch more CPU).
+    pub preview_ms: u64,
     /// How a process becomes an agent.
     pub matchers: Vec<Matcher>,
 }
@@ -47,6 +50,7 @@ impl Default for Config {
             subs_refresh_s: 60,
             subs_cmd: None,
             preview: true,
+            preview_ms: 100,
             matchers: default_matchers(),
         }
     }

@@ -30,13 +30,13 @@ and keep losing track of which pane is which.
 ## Features
 
 - **Live fleet view** — every agent with CPU%, resident RAM, uptime and a
-  running/idle dot. CPU is a real jiffies delta over wall-clock, no blocking
-  sleeps.
+  running/idle dot driven by real pane output (see below), not a CPU guess.
 - **Jump to pane** — `Enter` selects the agent's `session:window.pane` and
   retargets your client (across sessions if needed). In a tmux popup it closes
   right onto the pane.
-- **Pane preview** — a live `capture-pane` of the selected agent, with its real
-  ANSI colours.
+- **Realtime pane preview** — a background thread mirrors the selected agent's
+  pane every `preview_ms` (default 100ms) with its real ANSI colours, so you
+  watch it work live without the capture ever blocking input.
 - **Subscription usage** *(optional)* — plug in a command that reports your LLM
   quota (5-hour / weekly windows) and see it alongside the fleet.
 - **Zero-config** — sensible defaults; a small TOML file if you want to tweak.
@@ -103,6 +103,7 @@ run_cpu = 8            # fallback: live-CPU% that also counts as running
 refresh_ms = 1500      # fleet refresh cadence (ms)
 subs_refresh_s = 60    # subscription refresh cadence (s)
 preview = true         # show the pane-preview panel on startup
+preview_ms = 100       # preview capture + redraw cadence (ms); lower = snappier
 subs_cmd = "my-usage-script"   # optional; see below
 
 # Which processes count as agents. Omit to use the built-in defaults:

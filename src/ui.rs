@@ -158,11 +158,12 @@ fn render_preview(f: &mut Frame, area: Rect, app: &App) {
         .map(|a| format!("{} · {}", a.tool, a.name))
         .unwrap_or_else(|| "preview".to_string());
 
+    let text = app.preview_text();
     let inner_h = area.height.saturating_sub(2);
-    let total = app.preview.lines.len() as u16;
+    let total = text.lines.len() as u16;
     let scroll = total.saturating_sub(inner_h);
 
-    let p = Paragraph::new(app.preview.clone())
+    let p = Paragraph::new(text)
         .block(panel(&title))
         .scroll((scroll, 0));
     f.render_widget(p, area);

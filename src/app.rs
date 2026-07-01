@@ -2,9 +2,8 @@
 
 use crate::agent::{Agent, Detector, Fleet};
 use crate::config::Config;
+use crate::preview::{self, Preview};
 use crate::subs::{self, Shared};
-use crate::tmux;
-use ansi_to_tui::IntoText;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::Text;
 use std::time::{Duration, Instant};
@@ -14,10 +13,13 @@ pub struct App {
     pub fleet: Fleet,
     pub selected: usize,
     pub preview_on: bool,
-    pub preview: Text<'static>,
+    preview: Preview,
     pub subs: Shared,
     refresh: Duration,
     last_refresh: Instant,
+    /// Event-loop poll cadence == preview refresh cadence (keeps redraws in step
+    /// with the background capture thread).
+    pub poll: Duration,
     pub status: Option<String>,
     pub should_quit: bool,
     /// Set when the user picks a pane; the jump runs after the TUI is torn down.
@@ -27,6 +29,7 @@ pub struct App {
 impl App {
     pub fn new(cfg: Config) -> Self {
         let refresh = Duration::from_millis(cfg.refresh_ms);
+        let poll = Duration::from_millis(cfg.preview_ms.max(16));
         let preview_on = cfg.preview;
         let subs = subs::spawn(
             cfg.subs_cmd.clone(),
@@ -40,25 +43,36 @@ impl App {
         std::thread::sleep(Duration::from_millis(180));
         let fleet = detector.scan();
 
-        let mut app = App {
+        let want = if preview_on {
+            fleet.agents.first().and_then(|a| a.target.clone())
+        } else {
+            None
+        };
+        let preview = preview::spawn(want, poll);
+
+        App {
             detector,
             fleet,
             selected: 0,
             preview_on,
-            preview: Text::default(),
+            preview,
             subs,
             refresh,
             last_refresh: Instant::now(),
+            poll,
             status: None,
             should_quit: false,
             jump_to: None,
-        };
-        app.update_preview();
-        app
+        }
     }
 
     pub fn selected_agent(&self) -> Option<&Agent> {
         self.fleet.agents.get(self.selected)
+    }
+
+    /// Latest preview frame, cloned for rendering.
+    pub fn preview_text(&self) -> Text<'static> {
+        self.preview.lock().text.clone()
     }
 
     pub fn refresh_if_due(&mut self) {
@@ -70,23 +84,17 @@ impl App {
         if self.selected >= self.fleet.agents.len() {
             self.selected = self.fleet.agents.len().saturating_sub(1);
         }
-        self.update_preview();
+        self.sync_preview();
     }
 
-    /// (Re)capture the selected agent's pane so the preview stays live.
-    fn update_preview(&mut self) {
-        if !self.preview_on {
-            return;
-        }
-        self.preview = match self.selected_agent().and_then(|a| a.target.clone()) {
-            Some(t) => match tmux::capture(&t, true) {
-                Some(bytes) => bytes
-                    .into_text()
-                    .unwrap_or_else(|_| Text::raw(String::from_utf8_lossy(&bytes).into_owned())),
-                None => Text::raw("(could not capture pane)"),
-            },
-            None => Text::raw("no tmux pane for this agent"),
+    /// Tell the capture thread which pane to mirror (or nothing).
+    fn sync_preview(&self) {
+        let want = if self.preview_on {
+            self.selected_agent().and_then(|a| a.target.clone())
+        } else {
+            None
         };
+        self.preview.lock().want = want;
     }
 
     pub fn on_key(&mut self, key: KeyEvent) {
@@ -103,7 +111,7 @@ impl App {
             }
             KeyCode::Char('p') => {
                 self.preview_on = !self.preview_on;
-                self.update_preview();
+                self.sync_preview();
             }
             KeyCode::Char('r') => {
                 self.last_refresh = Instant::now() - self.refresh;
@@ -126,7 +134,7 @@ impl App {
     fn select(&mut self, idx: usize) {
         if self.selected != idx {
             self.selected = idx;
-            self.update_preview();
+            self.sync_preview();
         }
     }
 
