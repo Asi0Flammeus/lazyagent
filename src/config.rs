@@ -29,6 +29,16 @@ pub struct Config {
     /// Scrollback lines to capture for the preview (enables scrolling its
     /// history with Ctrl-u/Ctrl-d / PageUp/PageDown).
     pub preview_history: u32,
+    /// Remote hosts to monitor over ssh. Plain string = ssh destination
+    /// (`"crqpt"`, `"user@10.0.0.2"`, any `~/.ssh/config` alias) polled with
+    /// the default remote command; table form overrides the command:
+    /// `hosts = ["crqpt", { ssh = "vps", cmd = "~/bin/lazyagent --json" }]`.
+    pub hosts: Vec<HostCfg>,
+    /// Remote fleet poll cadence, milliseconds.
+    pub remote_refresh_ms: u64,
+    /// Remote pane-preview capture cadence, milliseconds. Each capture is an
+    /// ssh round-trip (multiplexed), so this runs slower than `preview_ms`.
+    pub remote_preview_ms: u64,
     /// How a process becomes an agent.
     pub matchers: Vec<Matcher>,
 }
@@ -44,6 +54,30 @@ pub struct Matcher {
     pub tool: String,
 }
 
+/// One `hosts` entry: a bare ssh destination, or destination + custom command.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum HostCfg {
+    Ssh(String),
+    Full {
+        ssh: String,
+        #[serde(default)]
+        cmd: Option<String>,
+    },
+}
+
+/// Normalized remote host: ssh destination (also the UI label) + the remote
+/// command that prints a fleet as JSON.
+#[derive(Debug, Clone)]
+pub struct Host {
+    pub ssh: String,
+    pub cmd: String,
+}
+
+/// Non-interactive ssh shells often miss `~/.cargo/bin`; prepend the usual
+/// install dirs so a plain `cargo install`ed binary is found.
+const REMOTE_CMD: &str = "PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:$PATH\" lazyagent --json";
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -55,6 +89,9 @@ impl Default for Config {
             preview: true,
             preview_ms: 100,
             preview_history: 300,
+            hosts: Vec::new(),
+            remote_refresh_ms: 2000,
+            remote_preview_ms: 500,
             matchers: default_matchers(),
         }
     }
@@ -87,7 +124,47 @@ impl Config {
         cfg
     }
 
+    /// `hosts` entries normalized to (ssh destination, remote command).
+    pub fn remote_hosts(&self) -> Vec<Host> {
+        self.hosts
+            .iter()
+            .map(|h| match h {
+                HostCfg::Ssh(ssh) => Host {
+                    ssh: ssh.clone(),
+                    cmd: REMOTE_CMD.to_string(),
+                },
+                HostCfg::Full { ssh, cmd } => Host {
+                    ssh: ssh.clone(),
+                    cmd: cmd.clone().unwrap_or_else(|| REMOTE_CMD.to_string()),
+                },
+            })
+            .collect()
+    }
+
     fn path() -> Option<PathBuf> {
         dirs::config_dir().map(|d| d.join("lazyagent").join("config.toml"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn parses_hosts_string_and_table_forms() {
+        let cfg: Config =
+            toml::from_str(r#"hosts = ["crqpt", { ssh = "vps", cmd = "~/bin/lazyagent --json" }]"#)
+                .unwrap();
+        let hosts = cfg.remote_hosts();
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].ssh, "crqpt");
+        assert!(hosts[0].cmd.contains("lazyagent --json"));
+        assert_eq!(hosts[1].ssh, "vps");
+        assert_eq!(hosts[1].cmd, "~/bin/lazyagent --json");
+    }
+
+    #[test]
+    fn no_hosts_by_default() {
+        assert!(Config::default().remote_hosts().is_empty());
     }
 }

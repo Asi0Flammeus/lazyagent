@@ -73,14 +73,31 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
     let waiting = app.attention_count();
     if waiting > 0 {
         spans.push(sep.clone());
-        spans.push(Span::styled(format!("▲ {waiting} waiting"), bold(theme::YELLOW)));
+        spans.push(Span::styled(
+            format!("▲ {waiting} waiting"),
+            bold(theme::YELLOW),
+        ));
     }
     spans.push(sep.clone());
     spans.push(Span::styled("CPU ", fg(theme::COMMENT)));
-    spans.push(Span::styled(format!("{}%", fleet.cpu_pct), bold(theme::ORANGE)));
-    spans.push(sep);
+    spans.push(Span::styled(
+        format!("{}%", fleet.cpu_pct),
+        bold(theme::ORANGE),
+    ));
+    spans.push(sep.clone());
     spans.push(Span::styled("RAM ", fg(theme::COMMENT)));
-    spans.push(Span::styled(format!("{:.1}G", fleet.ram_gb), bold(theme::CYAN)));
+    spans.push(Span::styled(
+        format!("{:.1}G", fleet.ram_gb),
+        bold(theme::CYAN),
+    ));
+    let down = app.remote_down();
+    if !down.is_empty() {
+        spans.push(sep);
+        spans.push(Span::styled(
+            format!("✗ {}", down.join(" ")),
+            bold(theme::RED),
+        ));
+    }
 
     let title = format!("lazyagent · {} agents", fleet.count());
     f.render_widget(Paragraph::new(Line::from(spans)).block(panel(&title)), area);
@@ -130,13 +147,35 @@ fn render_list(f: &mut Frame, area: Rect, app: &App) {
         } else {
             "\n  No agents match"
         };
-        let p = Paragraph::new(msg).style(fg(theme::COMMENT)).block(panel(&title));
+        let p = Paragraph::new(msg)
+            .style(fg(theme::COMMENT))
+            .block(panel(&title));
         f.render_widget(p, area);
         return;
     }
 
-    let header = Row::new(["", "TOOL", "AGENT", "UP", "CPU", "IDLE", "RAM"])
-        .style(bold(theme::COMMENT));
+    // The HOST column only exists once a remote agent is visible, so purely
+    // local fleets keep the original compact table.
+    let host_w = agents
+        .iter()
+        .filter_map(|(a, _)| a.host.as_ref().map(|h| h.len()))
+        .max();
+
+    let mut titles = vec!["", "TOOL", "AGENT", "UP", "CPU", "IDLE", "RAM"];
+    let mut widths = vec![
+        Constraint::Length(1),
+        Constraint::Length(6),
+        Constraint::Min(6),
+        Constraint::Length(5),
+        Constraint::Length(4),
+        Constraint::Length(5),
+        Constraint::Length(5),
+    ];
+    if let Some(w) = host_w {
+        titles.insert(2, "HOST");
+        widths.insert(2, Constraint::Length(w.clamp(4, 12) as u16));
+    }
+    let header = Row::new(titles).style(bold(theme::COMMENT));
 
     let rows: Vec<Row> = agents
         .iter()
@@ -155,29 +194,35 @@ fn render_list(f: &mut Frame, area: Rect, app: &App) {
             } else {
                 theme::COMMENT
             };
-            let cpu_color = if a.cpu > 80 { theme::RED } else { theme::COMMENT };
-            let idle_color = if *attention { theme::YELLOW } else { theme::COMMENT };
-            Row::new(vec![
+            let cpu_color = if a.cpu > 80 {
+                theme::RED
+            } else {
+                theme::COMMENT
+            };
+            let idle_color = if *attention {
+                theme::YELLOW
+            } else {
+                theme::COMMENT
+            };
+            let mut cells = vec![
                 Cell::from(Span::styled(glyph, bold(glyph_color))),
-                Cell::from(Span::styled(a.tool.clone(), bold(theme::tool_color(&a.tool)))),
+                Cell::from(Span::styled(
+                    a.tool.clone(),
+                    bold(theme::tool_color(&a.tool)),
+                )),
                 Cell::from(Span::styled(a.name.clone(), fg(name_color))),
                 Cell::from(Span::styled(a.uptime.clone(), fg(theme::COMMENT))),
                 Cell::from(Span::styled(format!("{}%", a.cpu), fg(cpu_color))),
                 Cell::from(Span::styled(fmt_idle(a), fg(idle_color))),
                 Cell::from(Span::styled(fmt_ram(a.ram_mb), fg(theme::COMMENT))),
-            ])
+            ];
+            if host_w.is_some() {
+                let host = a.host.clone().unwrap_or_default();
+                cells.insert(2, Cell::from(Span::styled(host, fg(theme::PURPLE))));
+            }
+            Row::new(cells)
         })
         .collect();
-
-    let widths = [
-        Constraint::Length(1),
-        Constraint::Length(6),
-        Constraint::Min(6),
-        Constraint::Length(5),
-        Constraint::Length(4),
-        Constraint::Length(5),
-        Constraint::Length(5),
-    ];
 
     let table = Table::new(rows, widths)
         .header(header)
@@ -194,7 +239,10 @@ fn render_list(f: &mut Frame, area: Rect, app: &App) {
 fn render_preview(f: &mut Frame, area: Rect, app: &App) {
     let base = app
         .selected_agent()
-        .map(|a| format!("{} · {}", a.tool, a.name))
+        .map(|a| match &a.host {
+            Some(h) => format!("{} · {} @ {}", a.tool, a.name, h),
+            None => format!("{} · {}", a.tool, a.name),
+        })
         .unwrap_or_else(|| "preview".to_string());
     let title = if app.preview_scroll > 0 {
         format!("{base}  ↑{}", app.preview_scroll)
@@ -210,7 +258,9 @@ fn render_preview(f: &mut Frame, area: Rect, app: &App) {
     let bottom = total.saturating_sub(inner_h);
     let scroll = bottom.saturating_sub(app.preview_scroll);
 
-    let p = Paragraph::new(text).block(panel(&title)).scroll((scroll, 0));
+    let p = Paragraph::new(text)
+        .block(panel(&title))
+        .scroll((scroll, 0));
     f.render_widget(p, area);
 }
 
@@ -221,7 +271,11 @@ fn render_subs(f: &mut Frame, area: Rect, s: &Subs) {
 
     let mut lines = Vec::new();
     for (provider, color) in [("claude", theme::ORANGE), ("gpt", theme::PURPLE)] {
-        let w: &Windows = if provider == "claude" { &s.claude } else { &s.gpt };
+        let w: &Windows = if provider == "claude" {
+            &s.claude
+        } else {
+            &s.gpt
+        };
         lines.push(usage_line(provider, color, "5h", w.h5, &w.h5r, bar_w));
         lines.push(usage_line(provider, color, "wk", w.wk, &w.wkr, bar_w));
     }
@@ -285,7 +339,11 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::styled(*desc, fg(theme::COMMENT)));
     }
     spans.push(Span::styled(
-        format!("    sort:{} · filter:{}", app.sort.label(), app.filter.label()),
+        format!(
+            "    sort:{} · filter:{}",
+            app.sort.label(),
+            app.filter.label()
+        ),
         fg(theme::COMMENT),
     ));
     f.render_widget(

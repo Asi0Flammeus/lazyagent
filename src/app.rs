@@ -2,7 +2,8 @@
 
 use crate::agent::{Agent, Detector, Fleet};
 use crate::config::Config;
-use crate::preview::{self, Preview};
+use crate::preview::{self, Pane, Preview};
+use crate::remote::{self, Remotes};
 use crate::subs::{self, Shared};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::Text;
@@ -87,24 +88,29 @@ pub struct App {
     pub filter: Filter,
     pub mode: Mode,
     pub query: String,
-    /// Pids that finished (running -> idle) and haven't been looked at yet.
-    attention: HashSet<i32>,
-    /// Previous scan's running state per pid, to detect finish transitions.
-    prev_running: HashMap<i32, bool>,
+    /// Agents that finished (running -> idle) and haven't been looked at yet,
+    /// keyed by (host, pid) — pids alone collide across hosts.
+    attention: HashSet<(Option<String>, i32)>,
+    /// Previous scan's running state per (host, pid), to detect finish
+    /// transitions.
+    prev_running: HashMap<(Option<String>, i32), bool>,
     pub preview_on: bool,
     pub zoom: bool,
     /// Lines scrolled up from the bottom of the preview (0 = follow latest).
     pub preview_scroll: u16,
     preview_history: u16,
     preview: Preview,
+    /// Latest fleet snapshot per configured remote host, fed by ssh pollers.
+    remotes: Remotes,
     pub subs: Shared,
     refresh: Duration,
     last_refresh: Instant,
     pub poll: Duration,
     pub status: Option<String>,
     pub should_quit: bool,
-    /// Set when the user picks a pane; the jump runs after the TUI is torn down.
-    pub jump_to: Option<String>,
+    /// Set when the user picks a pane; the jump runs after the TUI is torn
+    /// down. `(remote host, pane target)` — host `None` = local tmux.
+    pub jump_to: Option<(Option<String>, String)>,
 }
 
 impl App {
@@ -117,6 +123,11 @@ impl App {
             cfg.subs_cmd.clone(),
             Duration::from_secs(cfg.subs_refresh_s.max(5)),
         );
+        let remotes = remote::spawn(
+            cfg.remote_hosts(),
+            Duration::from_millis(cfg.remote_refresh_ms.max(500)),
+        );
+        let remote_poll = Duration::from_millis(cfg.remote_preview_ms.max(100));
 
         // Prime a CPU baseline, brief settle, then a first real sample so the
         // opening frame already shows CPU%.
@@ -125,18 +136,18 @@ impl App {
         std::thread::sleep(Duration::from_millis(180));
         let fleet = detector.scan();
 
-        let prev_running = fleet.agents.iter().map(|a| (a.pid, a.running)).collect();
+        let prev_running = fleet.agents.iter().map(|a| (key(a), a.running)).collect();
         let attention = HashSet::new();
         let sort = Sort::Smart;
         let filter = Filter::All;
 
         let view = build_view(&fleet, sort, filter, "", &attention);
         let want = if preview_on {
-            view.first().and_then(|&i| fleet.agents[i].target.clone())
+            view.first().and_then(|&i| pane(&fleet.agents[i]))
         } else {
             None
         };
-        let preview = preview::spawn(want, poll, history);
+        let preview = preview::spawn(want, poll, remote_poll, history);
 
         App {
             detector,
@@ -154,6 +165,7 @@ impl App {
             preview_scroll: 0,
             preview_history: history.min(u16::MAX as u32) as u16,
             preview,
+            remotes,
             subs,
             refresh,
             last_refresh: Instant::now(),
@@ -174,7 +186,7 @@ impl App {
             .iter()
             .map(|&i| {
                 let a = &self.fleet.agents[i];
-                (a, self.attention.contains(&a.pid))
+                (a, self.attention.contains(&key(a)))
             })
             .collect()
     }
@@ -191,37 +203,62 @@ impl App {
         self.preview.lock().text.clone()
     }
 
+    /// Remote hosts whose last poll failed (shown as ✗ in the header).
+    pub fn remote_down(&self) -> Vec<String> {
+        self.remotes
+            .lock()
+            .iter()
+            .filter(|h| h.err.is_some())
+            .map(|h| h.name.clone())
+            .collect()
+    }
+
     pub fn refresh_if_due(&mut self) {
         if self.last_refresh.elapsed() < self.refresh {
             return;
         }
-        let fleet = self.detector.scan();
+        let mut fleet = self.detector.scan();
+        for h in self.remotes.lock().iter() {
+            if let Some(f) = &h.fleet {
+                fleet.absorb(f.clone());
+            }
+        }
 
         // Detect finish transitions (running -> idle) and acknowledgements.
         for a in &fleet.agents {
-            if matches!(self.prev_running.get(&a.pid), Some(true)) && !a.running {
-                self.attention.insert(a.pid);
+            if matches!(self.prev_running.get(&key(a)), Some(true)) && !a.running {
+                self.attention.insert(key(a));
             }
             if a.running {
-                self.attention.remove(&a.pid);
+                self.attention.remove(&key(a));
             }
         }
-        self.prev_running = fleet.agents.iter().map(|a| (a.pid, a.running)).collect();
-        let alive: HashSet<i32> = fleet.agents.iter().map(|a| a.pid).collect();
-        self.attention.retain(|pid| alive.contains(pid));
+        self.prev_running = fleet.agents.iter().map(|a| (key(a), a.running)).collect();
+        let alive: HashSet<_> = fleet.agents.iter().map(key).collect();
+        self.attention.retain(|k| alive.contains(k));
 
         self.fleet = fleet;
         self.last_refresh = Instant::now();
         self.rebuild_view();
     }
 
-    /// Recompute the filtered/sorted view, keeping the same agent selected (by
-    /// pid) across reorders when possible.
+    /// Recompute the filtered/sorted view, keeping the same agent selected
+    /// across reorders when possible.
     fn rebuild_view(&mut self) {
-        let keep = self.selected_agent().map(|a| a.pid);
-        self.view = build_view(&self.fleet, self.sort, self.filter, &self.query, &self.attention);
+        let keep = self.selected_agent().map(key);
+        self.view = build_view(
+            &self.fleet,
+            self.sort,
+            self.filter,
+            &self.query,
+            &self.attention,
+        );
         self.selected = keep
-            .and_then(|pid| self.view.iter().position(|&i| self.fleet.agents[i].pid == pid))
+            .and_then(|k| {
+                self.view
+                    .iter()
+                    .position(|&i| key(&self.fleet.agents[i]) == k)
+            })
             .unwrap_or(0);
         if self.selected >= self.view.len() {
             self.selected = self.view.len().saturating_sub(1);
@@ -231,7 +268,7 @@ impl App {
 
     fn sync_preview(&self) {
         let want = if self.preview_on || self.zoom {
-            self.selected_agent().and_then(|a| a.target.clone())
+            self.selected_agent().and_then(pane)
         } else {
             None
         };
@@ -347,26 +384,41 @@ impl App {
     fn select(&mut self, idx: usize) {
         self.selected = idx;
         self.preview_scroll = 0;
-        if let Some(pid) = self.selected_agent().map(|a| a.pid) {
-            self.attention.remove(&pid);
+        if let Some(k) = self.selected_agent().map(key) {
+            self.attention.remove(&k);
         }
         self.sync_preview();
     }
 
     fn activate(&mut self) {
-        let picked = self.selected_agent().map(|a| (a.pid, a.target.clone()));
+        let picked = self
+            .selected_agent()
+            .map(|a| (key(a), a.host.clone(), a.target.clone()));
         match picked {
-            Some((pid, Some(target))) => {
-                self.attention.remove(&pid);
-                self.jump_to = Some(target);
+            Some((k, host, Some(target))) => {
+                self.attention.remove(&k);
+                self.jump_to = Some((host, target));
                 self.should_quit = true;
             }
-            Some((_, None)) => {
+            Some((_, _, None)) => {
                 self.status = Some("this agent is not in a tmux pane".to_string())
             }
             None => {}
         }
     }
+}
+
+/// Attention/identity key: pids collide across hosts, so key on both.
+fn key(a: &Agent) -> (Option<String>, i32) {
+    (a.host.clone(), a.pid)
+}
+
+/// The preview pane for an agent, if it lives in a (possibly remote) tmux pane.
+fn pane(a: &Agent) -> Option<Pane> {
+    a.target.as_ref().map(|t| Pane {
+        host: a.host.clone(),
+        target: t.clone(),
+    })
 }
 
 /// Build the ordered/filtered list of indices into `fleet.agents`.
@@ -375,7 +427,7 @@ fn build_view(
     sort: Sort,
     filter: Filter,
     query: &str,
-    attention: &HashSet<i32>,
+    attention: &HashSet<(Option<String>, i32)>,
 ) -> Vec<usize> {
     let needle = query.to_lowercase();
     let mut idx: Vec<usize> = (0..fleet.agents.len())
@@ -403,8 +455,8 @@ fn build_view(
 }
 
 /// Smart-sort bucket: waiting-for-you (0) < running (1) < idle (2).
-fn group(a: &Agent, attention: &HashSet<i32>) -> u8 {
-    if attention.contains(&a.pid) {
+fn group(a: &Agent, attention: &HashSet<(Option<String>, i32)>) -> u8 {
+    if attention.contains(&key(a)) {
         0
     } else if a.running {
         1
@@ -414,7 +466,8 @@ fn group(a: &Agent, attention: &HashSet<i32>) -> u8 {
 }
 
 fn haystack(a: &Agent) -> String {
-    format!("{} {} {}", a.tool, a.name, a.project).to_lowercase()
+    let host = a.host.as_deref().unwrap_or("");
+    format!("{} {} {} {}", a.tool, a.name, a.project, host).to_lowercase()
 }
 
 /// Case-insensitive subsequence match (`needle` already lowercased).

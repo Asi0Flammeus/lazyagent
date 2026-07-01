@@ -5,6 +5,7 @@ mod agent;
 mod app;
 mod config;
 mod preview;
+mod remote;
 mod subs;
 mod theme;
 mod tmux;
@@ -30,7 +31,8 @@ fn main() -> io::Result<()> {
 
     let cfg = Config::load();
 
-    // `--json`: print the detected fleet once and exit (scriptable backend).
+    // `--json`: print the locally detected fleet once and exit. Intentionally
+    // local-only — it is also the backend that remote hosts are polled with.
     if args.iter().any(|a| a == "--json") {
         let mut detector = agent::Detector::new(cfg);
         detector.prime();
@@ -47,9 +49,11 @@ fn main() -> io::Result<()> {
     result?;
 
     // Jump only after the TUI is torn down, so the tmux popup closes onto the
-    // selected pane.
-    if let Some(target) = app.jump_to {
-        tmux::jump(&target);
+    // selected pane. Remote panes go through ssh + a local attach window.
+    match app.jump_to {
+        Some((None, target)) => tmux::jump(&target),
+        Some((Some(host), target)) => remote::jump(&host, &target),
+        None => {}
     }
     Ok(())
 }
@@ -75,7 +79,7 @@ fn print_help() {
          A lazygit-style TUI for your running AI coding agents in tmux.\n\n\
          USAGE:\n    lazyagent [FLAGS]\n\n\
          FLAGS:\n\
-         \x20   --json         Print the detected fleet as JSON and exit\n\
+         \x20   --json         Print the locally detected fleet as JSON and exit\n\
          \x20   -h, --help     Show this help\n\
          \x20   -V, --version  Show version\n\n\
          KEYS:\n\

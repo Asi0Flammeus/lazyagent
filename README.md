@@ -42,6 +42,11 @@ and keep losing track of which pane is which.
 - **Zero-config** — sensible defaults; a small TOML file if you want to tweak.
 - **Scriptable** — `lazyagent --json` prints the detected fleet for your own
   status bars / scripts.
+- **Remote hosts** *(optional)* — monitor agents on other machines over ssh:
+  each configured host is polled with `ssh <host> lazyagent --json`, its agents
+  appear in the same list under a HOST column, the preview mirrors remote panes,
+  and `Enter` opens (or reuses) a local window running `ssh -t <host> tmux
+  attach` landed on the right pane.
 - **Attention view** — when an agent finishes (running→idle) it's flagged `▲`,
   counted as "waiting" in the header, given an idle-for timer, and (in smart
   sort) pushed to the top — so you always see who needs you first.
@@ -122,6 +127,11 @@ preview_ms = 100       # preview capture + redraw cadence (ms); lower = snappier
 preview_history = 300  # scrollback lines captured for the preview (Ctrl-u/d scrolls)
 subs_cmd = "my-usage-script"   # optional; see below
 
+# Remote hosts to monitor over ssh (optional; see below).
+hosts = ["crqpt"]
+remote_refresh_ms = 2000   # remote fleet poll cadence (ms)
+remote_preview_ms = 500    # remote pane-preview capture cadence (ms)
+
 # Which processes count as agents. Omit to use the built-in defaults:
 #   claude, pi, omp, and `bun` whose command line contains
 #   "pi-coding-agent" or "/omp".
@@ -151,6 +161,36 @@ Set `subs_cmd` to any command that prints this JSON on stdout:
 humanized times until reset. The command runs on a background thread, so a slow
 probe never blocks the UI; the panel stays hidden until it returns
 `available: true`.
+
+### Remote hosts
+
+Add ssh destinations (anything your `~/.ssh/config` resolves) to `hosts` and
+lazyagent monitors the agents running *on those machines* alongside your local
+ones:
+
+```toml
+hosts = ["crqpt", { ssh = "user@10.0.0.2", cmd = "~/bin/lazyagent --json" }]
+```
+
+Each host needs `lazyagent` installed (it is its own backend: the poll is just
+`ssh <host> lazyagent --json`) and key-based auth (`BatchMode=yes` — no
+password prompts). The default remote command prepends `~/.cargo/bin` and
+`~/.local/bin` to `PATH`, since non-interactive ssh shells usually miss them;
+the table form overrides the command entirely.
+
+All ssh traffic shares a multiplexed control socket (`ControlMaster=auto`,
+`ControlPersist=120`), so only the first connection pays a handshake — polls
+and preview captures after that are cheap round-trips. Remote panes are
+captured at `remote_preview_ms` instead of `preview_ms`.
+
+A HOST column appears in the table as soon as a remote agent is visible, and
+the preview title gains an `@ host` suffix. If a host stops answering, its
+agents are dropped (never shown stale) and the header shows `✗ <host>`.
+Jumping to a remote agent retargets the remote tmux (window, pane, and any
+client attached there), then reuses a local tmux window named after the host if
+you have one, or opens a new one running `ssh -t <host> tmux attach`. Remote
+agents that don't live in a tmux pane are listed and previewable as
+"no tmux pane", same as local ones.
 
 ## License
 

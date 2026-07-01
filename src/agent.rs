@@ -4,11 +4,11 @@
 
 use crate::config::Config;
 use crate::tmux;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
     pub pid: i32,
     pub tool: String,
@@ -22,9 +22,12 @@ pub struct Agent {
     /// Seconds since this pane last produced output (small while active).
     pub since_output: u64,
     pub target: Option<String>,
+    /// Remote host label (ssh destination) — `None` for local agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Fleet {
     pub agents: Vec<Agent>,
     pub running: usize,
@@ -38,6 +41,30 @@ impl Fleet {
     }
     pub fn idle(&self) -> usize {
         self.agents.len() - self.running
+    }
+
+    /// Build a fleet from raw agents: oldest first (a stable mental ordering
+    /// that doesn't jump around) and aggregate counters.
+    pub fn from_agents(mut agents: Vec<Agent>) -> Fleet {
+        agents.sort_by(|a, b| b.secs.cmp(&a.secs));
+        let running = agents.iter().filter(|a| a.running).count();
+        let cpu_pct = agents.iter().map(|a| a.cpu as u32).sum();
+        let ram_gb =
+            (agents.iter().map(|a| a.ram_mb).sum::<u64>() as f64 / 1024.0 * 10.0).round() / 10.0;
+        Fleet {
+            agents,
+            running,
+            cpu_pct,
+            ram_gb,
+        }
+    }
+
+    /// Fold another (remote) fleet into this one: append its agents, restore
+    /// ordering, recompute the aggregates.
+    pub fn absorb(&mut self, other: Fleet) {
+        let mut agents = std::mem::take(&mut self.agents);
+        agents.extend(other.agents);
+        *self = Fleet::from_agents(agents);
     }
 }
 
@@ -123,8 +150,7 @@ impl Detector {
             // alone misses agents that are busy but I/O-bound on the model API.
             let active = match activity {
                 Some(act) => {
-                    now_epoch.saturating_sub(act) < self.cfg.active_secs
-                        || cpu >= self.cfg.run_cpu
+                    now_epoch.saturating_sub(act) < self.cfg.active_secs || cpu >= self.cfg.run_cpu
                 }
                 None => cpu >= self.cfg.run_cpu,
             };
@@ -142,6 +168,7 @@ impl Detector {
                 running: active,
                 since_output,
                 target,
+                host: None,
             });
         }
 
@@ -151,20 +178,7 @@ impl Detector {
         }
         self.prev.retain(|pid, _| alive.contains(pid));
 
-        // Oldest first — a stable mental ordering that doesn't jump around.
-        agents.sort_by(|a, b| b.secs.cmp(&a.secs));
-
-        let running = agents.iter().filter(|a| a.running).count();
-        let cpu_pct = agents.iter().map(|a| a.cpu as u32).sum();
-        let ram_gb = (agents.iter().map(|a| a.ram_mb).sum::<u64>() as f64 / 1024.0 * 10.0).round()
-            / 10.0;
-
-        Fleet {
-            agents,
-            running,
-            cpu_pct,
-            ram_gb,
-        }
+        Fleet::from_agents(agents)
     }
 
     fn collect_procs(&self) -> Vec<Proc> {
@@ -351,7 +365,24 @@ fn read_btime() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_uptime, parse_stat};
+    use super::{fmt_uptime, parse_stat, Agent, Fleet};
+
+    fn agent(pid: i32, secs: u64, cpu: u16, ram_mb: u64, running: bool) -> Agent {
+        Agent {
+            pid,
+            tool: "omp".into(),
+            project: "p".into(),
+            name: "n".into(),
+            uptime: String::new(),
+            secs,
+            cpu,
+            ram_mb,
+            running,
+            since_output: 0,
+            target: None,
+            host: None,
+        }
+    }
 
     #[test]
     fn parse_stat_basic() {
@@ -372,5 +403,37 @@ mod tests {
         assert_eq!(fmt_uptime(15120).0, "4h12");
         assert_eq!(fmt_uptime(183_600).0, "2d3h"); // 2*86400 + 3*3600
         assert_eq!(fmt_uptime(0).0, "0m");
+    }
+
+    #[test]
+    fn absorb_merges_remote_fleet_and_recomputes_totals() {
+        let mut local = Fleet::from_agents(vec![agent(1, 100, 10, 512, true)]);
+        let mut remote = Fleet::from_agents(vec![
+            agent(1, 900, 5, 1024, false), // same pid as local — must coexist
+            agent(2, 50, 90, 512, true),
+        ]);
+        for a in &mut remote.agents {
+            a.host = Some("crqpt".into());
+        }
+        local.absorb(remote);
+
+        assert_eq!(local.count(), 3);
+        assert_eq!(local.running, 2);
+        assert_eq!(local.cpu_pct, 105);
+        assert_eq!(local.ram_gb, 2.0);
+        // Oldest first across hosts.
+        let secs: Vec<u64> = local.agents.iter().map(|a| a.secs).collect();
+        assert_eq!(secs, vec![900, 100, 50]);
+    }
+
+    #[test]
+    fn agent_json_roundtrip_keeps_host() {
+        // What a remote `--json` emits must parse back on the client.
+        let fleet = Fleet::from_agents(vec![agent(7, 60, 0, 100, false)]);
+        let json = serde_json::to_string(&fleet).unwrap();
+        assert!(!json.contains("host")); // None is skipped on the wire
+        let parsed: Fleet = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.agents[0].pid, 7);
+        assert_eq!(parsed.agents[0].host, None);
     }
 }
