@@ -9,23 +9,24 @@ tmux drops you on that agent's pane.
 Built for people who run several agents at once (Claude Code, Pi, Oh-My-Pi, …)
 and keep losing track of which pane is which.
 
-```text
-╭ lazyagent · 5 agents ───────────────────────────────────────────────────────────╮
-│ ● 2 running   ·   3 idle   ·   CPU 37%   ·   RAM 2.8G                             │
-╰──────────────────────────────────────────────────────────────────────────────────╯
-╭ Agents (5) ─────────────────────────────────╮╭ omp · fix-cloud ─────────────────╮
-│    TOOL    AGENT              UP    CPU  RAM ││ server probe written             │
-│▍● omp     fix-cloud          1h58  12%  571M││ ⟨Wall: 0.23s | Timeout: 300s⟩    │
-│ ○ omp     reduce-server-cost 1h48   5%  636M││                                  │
-│ ○ omp     change-ajelex-imag 1h36   4%  458M││ The CLAUDE.md file is updated …  │
-│ ○ omp     bec-pr-review      1h33   2%  717M│╰──────────────────────────────────╯
-│ ● omp     ghost              36m   14%  451M│╭ Subscriptions ───────────────────╮
-│                                             ││claude 5h ▓▓▓▓▓▓░░░░░░░  42% ·3h28 │
-│                                             ││claude wk ▓▓▓░░░░░░░░░░  21% ·4d16h│
-│                                             ││gpt    wk ▓▓▓▓▓▓▓▓▓░░░░  63% ·5d4h │
-╰─────────────────────────────────────────────╯╰──────────────────────────────────╯
- j/k move · g/G top/bottom · ⏎ jump · p preview · r refresh · q quit
-```
+![lazyagent — monitoring a fleet of AI coding agents across tmux panes, with a live pane preview and subscription-usage panel](docs/screenshot.png)
+
+## Requirements
+
+- **Linux.** Detection reads the `/proc` filesystem — `/proc/<pid>/stat` for
+  CPU/uptime, `/proc/<pid>/status` (`VmRSS`) for RAM, `/proc/stat` for boot
+  time. macOS and Windows are **not** supported.
+- **tmux.** lazyagent lives inside tmux: it maps each agent to its
+  `session:window.pane` via `tmux list-panes -a`, mirrors panes with
+  `capture-pane`, and jumps by retargeting your client. No tmux, no lazyagent.
+- **A Rust toolchain** (`cargo`, stable — edition 2021) to build and install
+  from source.
+- **A truecolor terminal** *(recommended).* The live preview replays real
+  24-bit ANSI colours; a `TERM` with truecolor support (e.g. `tmux-256color`
+  with the `Tc`/`RGB` capability) renders it faithfully.
+- **ssh with key-based auth** *(optional).* Only for the remote-hosts feature —
+  each remote machine also needs `lazyagent` installed. See
+  [Remote hosts](#remote-hosts).
 
 ## Features
 
@@ -55,7 +56,7 @@ and keep losing track of which pane is which.
 
 ## Install
 
-Requires a Rust toolchain and `tmux`.
+See the [Requirements](#requirements) above, then from a clone of the repo:
 
 ```sh
 cargo install --path .
@@ -63,7 +64,10 @@ cargo install --path .
 # cargo install lazyagent
 ```
 
-This drops `lazyagent` in `~/.cargo/bin`.
+This drops the `lazyagent` binary in `~/.cargo/bin` (make sure it's on your
+`PATH`). For a step-by-step walkthrough — including installing the Rust
+toolchain, wiring the tmux keybinding, and verifying the install — see
+[INSTALL.md](INSTALL.md).
 
 ## tmux setup
 
