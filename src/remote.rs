@@ -10,6 +10,8 @@
 use crate::agent::Fleet;
 use crate::config::Host;
 use parking_lot::Mutex;
+use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::thread;
@@ -33,7 +35,7 @@ pub fn spawn(hosts: Vec<Host>, every: Duration) -> Remotes {
             .iter()
             .map(|h| HostState {
                 name: h.ssh.clone(),
-                fleet: None,
+                fleet: load_cache(&h.ssh),
                 err: None,
             })
             .collect(),
@@ -42,6 +44,9 @@ pub fn spawn(hosts: Vec<Host>, every: Duration) -> Remotes {
         let out = states.clone();
         thread::spawn(move || loop {
             let fetched = fetch(&host);
+            if let Ok(fleet) = &fetched {
+                save_cache(&host.ssh, fleet);
+            }
             {
                 let mut s = out.lock();
                 match fetched {
@@ -79,6 +84,38 @@ fn fetch(host: &Host) -> Result<Fleet, String> {
     Ok(fleet)
 }
 
+/// Cache file for one host's last good fleet. Seeding `HostState` from it on
+/// spawn means the next popup shows a host's agents on the first frame instead
+/// of an empty gap until the first ssh round-trip returns.
+fn cache_path(dest: &str) -> Option<PathBuf> {
+    let slug: String = dest
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    dirs::cache_dir().map(|d| d.join("lazyagent").join(format!("remote-{slug}.json")))
+}
+
+fn load_cache(dest: &str) -> Option<Fleet> {
+    let data = fs::read(cache_path(dest)?).ok()?;
+    serde_json::from_slice(&data).ok()
+}
+
+fn save_cache(dest: &str, fleet: &Fleet) {
+    let Some(path) = cache_path(dest) else { return };
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Ok(data) = serde_json::to_vec(fleet) {
+        let _ = fs::write(path, data);
+    }
+}
+
+/// How long the shared ssh control master lingers after its last use. Long
+/// enough that reopening the popup within a work session reuses a warm socket
+/// — polls and pane captures become cheap mux round-trips instead of paying a
+/// fresh TCP+auth handshake every time the popup is summoned.
+const CONTROL_PERSIST_SECS: u32 = 900;
+
 /// `ssh <dest>` with the batch + multiplexing options shared by every remote
 /// call. The remote command is appended by the caller.
 fn ssh(dest: &str) -> Command {
@@ -90,9 +127,9 @@ fn ssh(dest: &str) -> Command {
         "ConnectTimeout=5",
         "-o",
         "ControlMaster=auto",
-        "-o",
-        "ControlPersist=120",
     ]);
+    c.arg("-o")
+        .arg(format!("ControlPersist={CONTROL_PERSIST_SECS}"));
     let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
     c.arg("-o").arg(format!("ControlPath={dir}/lazyagent-%C"));
     c.arg(dest);
@@ -156,12 +193,29 @@ fn quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::quote;
+    use super::{load_cache, quote, save_cache};
+    use crate::agent::Fleet;
 
     #[test]
     fn quotes_shell_metacharacters() {
         assert_eq!(quote("main:1.0"), "'main:1.0'");
         assert_eq!(quote("a'b"), r"'a'\''b'");
         assert_eq!(quote("x; rm -rf"), "'x; rm -rf'");
+    }
+
+    #[test]
+    fn cache_round_trips_a_fleet() {
+        let tmp = std::env::temp_dir().join(format!("lazyagent-test-{}", std::process::id()));
+        std::env::set_var("XDG_CACHE_HOME", &tmp);
+        let dest = "user@host:2222";
+
+        assert!(load_cache(dest).is_none(), "empty cache yields None");
+
+        let fleet = Fleet::from_agents(Vec::new());
+        save_cache(dest, &fleet);
+        let loaded = load_cache(dest).expect("saved fleet loads back");
+        assert_eq!(loaded.count(), fleet.count());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

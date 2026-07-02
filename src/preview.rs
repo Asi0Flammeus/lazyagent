@@ -58,8 +58,15 @@ pub fn spawn(
     remote_every: Duration,
     history: u32,
 ) -> Preview {
+    // Seed the first frame synchronously only when it's cheap: a local
+    // capture-pane. A remote pane would block startup on a cold ssh handshake
+    // (up to ConnectTimeout), so show a placeholder and let the thread fill it.
+    let text = match &initial {
+        Some(p) if p.host.is_some() => Text::raw("connecting…"),
+        other => capture(other, history),
+    };
     let shared: Preview = Arc::new(Mutex::new(Shared {
-        text: capture(&initial, history),
+        text,
         want: initial,
     }));
     let handle = shared.clone();

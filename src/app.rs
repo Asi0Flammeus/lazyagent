@@ -134,7 +134,15 @@ impl App {
         let mut detector = Detector::new(cfg);
         detector.prime();
         std::thread::sleep(Duration::from_millis(180));
-        let fleet = detector.scan();
+        let mut fleet = detector.scan();
+        // Fold in the remote fleets right away — they're seeded from the
+        // on-disk cache, so remote lines are on the very first frame instead
+        // of waiting for the first refresh tick (~refresh_ms later).
+        for h in remotes.lock().iter() {
+            if let Some(f) = &h.fleet {
+                fleet.absorb(f.clone());
+            }
+        }
 
         let prev_running = fleet.agents.iter().map(|a| (key(a), a.running)).collect();
         let attention = HashSet::new();
